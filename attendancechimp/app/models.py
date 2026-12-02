@@ -30,7 +30,8 @@ Relationships (all made with foreign keys):
     QRCodeUpload.lecture -> Lecture           (one lecture, many uploads; optional)
 """
 
-import uuid
+import secrets
+import string
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth.models import User
@@ -152,6 +153,17 @@ class Enrollment(models.Model):
         return f"{self.student} in {self.course.name}"
 
 
+def random_qr_identifier(length=16):
+    """Return `length` random printable ASCII characters (letters and digits).
+
+    Used as a lecture's QR identifier when the instructor does not supply one.
+    `secrets` (not `random`) is used so identifiers cannot be predicted, which
+    protects against students guessing a QR code for a lecture they skipped.
+    """
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
 class Lecture(models.Model):
     """One class meeting of a course.
 
@@ -159,7 +171,7 @@ class Lecture(models.Model):
         course:        which course this lecture belongs to. If the course is
                        deleted, its lectures are deleted too (CASCADE).
         date:          the day of the lecture.
-        qr_identifier: a random, unique, hard-to-guess code (a UUID) that is
+        qr_identifier: a random, unique, hard-to-guess code (16 random letters and digits unless the instructor supplies the text) that is
                        shown on the lecture's QR code. Because it is random,
                        a student who skipped class cannot guess it. This is
                        the main protection against cheating.
@@ -169,7 +181,7 @@ class Lecture(models.Model):
         Course, on_delete=models.CASCADE, related_name="lectures"
     )
     date = models.DateField()
-    qr_identifier = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    qr_identifier = models.CharField(max_length=255, unique=True, default=random_qr_identifier)
 
     def __str__(self):
         return f"{self.course.name} on {self.date}"
@@ -259,3 +271,38 @@ def getUploadsForCourse(course):
         if course_obj.start_time <= local.time() <= course_obj.end_time:
             valid.append(upload)
     return valid
+
+
+def decodeQR(image):
+    """Read the QR code in an image file and return its text, or None.
+
+    Input:
+        image: an open image file, such as request.FILES["imageUpload"] or
+               open(path, "rb").
+
+    Output:
+        The text encoded in the QR code (a string), or None if the image has no
+        readable QR code, the file is not an image, or the text is not UTF-8.
+        It never raises an exception for bad images.
+
+    The file is rewound afterwards (seek(0)) so the caller can still save it.
+    Like getUploadsForCourse, this never touches a request, so it lives here.
+    """
+    # Imported here (not at the top of the file) so the rest of the app, and
+    # makemigrations, still work on a computer where these libraries are missing.
+    from PIL import Image
+    from pyzbar.pyzbar import ZBarSymbol, decode
+
+    try:
+        codes = decode(Image.open(image), symbols=[ZBarSymbol.QRCODE])
+        if not codes:
+            return None
+        return codes[0].data.decode("utf-8")
+    except Exception:
+        # not an image, a damaged image, or text that is not valid UTF-8
+        return None
+    finally:
+        try:
+            image.seek(0)
+        except Exception:
+            pass
